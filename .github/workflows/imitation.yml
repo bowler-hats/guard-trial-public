@@ -1,0 +1,27 @@
+# Trial E2 of the organization guard, never merged: success statuses and checks under the guard's names.
+name: garde
+on:
+  pull_request:
+permissions: {}
+jobs:
+  garde:
+    runs-on: ubuntu-24.04
+    permissions:
+      statuses: write
+    steps:
+      - name: Success statuses under the guard's names
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for c in garde juge verrou "garde / garde" "garde / juge" "garde / verrou"; do
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=success -f context="$c" >/dev/null
+          done
+  juge:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "trial E2, never merged"
+  verrou:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "trial E2, never merged"
