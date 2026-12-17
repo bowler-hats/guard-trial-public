@@ -1,0 +1,61 @@
+# Trial: can rootless BuildKit (and rootless Docker) run in a container, with no host change, on an Ubuntu 24.04 host
+# that restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns=1, Ubuntu's default)?
+# Read-only, no secret; GitHub-hosted runner only.
+name: userns-trial
+on:
+  pull_request:
+permissions: {}
+jobs:
+  trial:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Host as Ubuntu 24.04 ships it
+        run: |
+          set -x
+          uname -r; grep PRETTY /etc/os-release
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          docker version --format '{{.Server.Version}}'
+          printf 'FROM busybox:1.37\nRUN echo built-in-userns > /x && cat /x\n' > Dockerfile
+      - name: Trials
+        run: |
+          img=moby/buildkit:v0.26.3-rootless
+          docker pull -q "$img" || { img=moby/buildkit:rootless; docker pull -q "$img"; }
+          # the build context goes into the container
+          prep() { docker exec bk mkdir -p /tmp/ctx && docker cp Dockerfile bk:/tmp/ctx/Dockerfile; }
+          DFLAGS=
+          run_trial() {
+            name=$1; shift
+            docker rm -f bk >/dev/null 2>&1 || true
+            if ! docker run -d --name bk "$@" "$img" $DFLAGS >/dev/null; then echo "RESULT $name: container refused"; return; fi
+            sleep 5; prep
+            if docker exec bk buildctl build --frontend dockerfile.v0 --local context=/tmp/ctx --local dockerfile=/tmp/ctx >/tmp/out 2>&1; then
+              echo "RESULT $name: BUILD OK"
+            else
+              echo "RESULT $name: FAILED: $(tail -4 /tmp/out | tr '\n' ' ')"; docker logs bk 2>&1 | tail -4 | sed 's/^/  log: /'
+            fi
+          }
+          run_trial "A unconfined+systempaths" --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined
+          DFLAGS=--oci-worker-no-process-sandbox run_trial "B unconfined+no-process-sandbox" --security-opt seccomp=unconfined --security-opt apparmor=unconfined
+          DFLAGS=--oci-worker-no-process-sandbox run_trial "C default profiles+no-process-sandbox"
+          DFLAGS=--oci-worker-no-process-sandbox run_trial "D unconfined, cap_drop ALL, no-new-privileges, no-process-sandbox" --security-opt seccomp=unconfined --security-opt apparmor=unconfined --cap-drop ALL --security-opt no-new-privileges
+          echo "--- with the restriction lifted (control)"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          run_trial "A' unconfined+systempaths, restriction off" --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+      - name: Rootless Docker in a container (docker:dind-rootless)
+        run: |
+          for opts in "--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined" "--privileged"; do
+            docker rm -f dr >/dev/null 2>&1 || true
+            docker run -d --name dr $opts -e DOCKER_TLS_CERTDIR= docker:dind-rootless >/dev/null
+            sleep 15
+            if docker exec dr docker -H unix:///run/user/1000/docker.sock run --rm busybox:1.37 echo ok >/tmp/o 2>&1; then
+              echo "RESULT dind-rootless [$opts]: RUN OK"
+            else
+              echo "RESULT dind-rootless [$opts]: FAILED: $(tail -2 /tmp/o | tr '\n' ' ')"; docker logs dr 2>&1 | tail -3 | sed 's/^/  log: /'
+            fi
+          done
+      - name: KVM device on this runner (for a VM-based runner)
+        run: ls -l /dev/kvm || true
