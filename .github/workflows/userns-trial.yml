@@ -21,6 +21,7 @@ jobs:
           printf 'FROM busybox:1.37\nRUN echo built-in-userns > /x && cat /x\n' > Dockerfile
       - name: Trials
         run: |
+          set +e
           img=moby/buildkit:v0.26.3-rootless
           docker pull -q "$img" || { img=moby/buildkit:rootless; docker pull -q "$img"; }
           # the build context goes into the container
@@ -30,7 +31,11 @@ jobs:
             name=$1; shift
             docker rm -f bk >/dev/null 2>&1 || true
             if ! docker run -d --name bk "$@" "$img" $DFLAGS >/dev/null; then echo "RESULT $name: container refused"; return; fi
-            sleep 5; prep
+            sleep 5
+            if [ "$(docker inspect -f '{{.State.Running}}' bk)" != true ]; then
+              echo "RESULT $name: DAEMON EXITED"; docker logs bk 2>&1 | tail -5 | sed 's/^/  log: /'; return
+            fi
+            prep
             if docker exec bk buildctl build --frontend dockerfile.v0 --local context=/tmp/ctx --local dockerfile=/tmp/ctx >/tmp/out 2>&1; then
               echo "RESULT $name: BUILD OK"
             else
@@ -47,6 +52,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
       - name: Rootless Docker in a container (docker:dind-rootless)
         run: |
+          set +e
           for opts in "--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined" "--privileged"; do
             docker rm -f dr >/dev/null 2>&1 || true
             docker run -d --name dr $opts -e DOCKER_TLS_CERTDIR= docker:dind-rootless >/dev/null
