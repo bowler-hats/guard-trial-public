@@ -1,0 +1,61 @@
+# Trial: matrix of objects from fromJSON, per-image concurrency, one output slot per matrix job, merged outputs.
+name: matrix-trial-called
+on:
+  workflow_call:
+    inputs:
+      images:
+        type: string
+        required: true
+    outputs:
+      refs:
+        value: ${{ jobs.collect.outputs.refs }}
+permissions: {}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.p.outputs.list }}
+    steps:
+      - id: p
+        env:
+          IMAGES: ${{ inputs.images }}
+        run: |
+          list=$(jq -c 'to_entries | map(.value + {slot: .key})' <<<"$IMAGES")
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+  publish:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.list) }}
+    concurrency:
+      group: matrix-trial-${{ github.repository }}-${{ matrix.image.name }}
+    outputs:
+      ref-0: ${{ matrix.image.slot == 0 && steps.out.outputs.ref || '' }}
+      ref-1: ${{ matrix.image.slot == 1 && steps.out.outputs.ref || '' }}
+      ref-2: ${{ matrix.image.slot == 2 && steps.out.outputs.ref || '' }}
+    steps:
+      - id: out
+        env:
+          NAME: ${{ matrix.image.name }}
+          CTX: ${{ matrix.image.context }}
+        run: |
+          sleep $((RANDOM % 7))
+          echo "ref=ghcr.io/example/$NAME@sha-$CTX" >> "$GITHUB_OUTPUT"
+  collect:
+    needs: [plan, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      refs: ${{ steps.c.outputs.refs }}
+    steps:
+      - id: c
+        env:
+          LIST: ${{ needs.plan.outputs.list }}
+          SLOTS: ${{ toJSON(needs.publish.outputs) }}
+        run: |
+          echo "SLOTS=$SLOTS"
+          refs=$(jq -c --argjson s "$SLOTS" 'map({(.name): $s["ref-\(.slot)"]}) | add' <<<"$LIST")
+          echo "refs=$refs" >> "$GITHUB_OUTPUT"

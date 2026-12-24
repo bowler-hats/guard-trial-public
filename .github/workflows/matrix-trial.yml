@@ -1,0 +1,23 @@
+name: matrix-trial
+on:
+  push:
+    branches: [claude/matrix-outputs-trial]
+permissions: {}
+jobs:
+  images:
+    uses: ./.github/workflows/matrix-trial-called.yml
+    with:
+      images: '[{"name":"guard-trial-public","context":"a"},{"name":"guard-trial-public-two","context":"b"},{"name":"guard-trial-public-three","context":"c"}]'
+  check:
+    needs: images
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          REFS: ${{ needs.images.outputs.refs }}
+        run: |
+          echo "REFS=$REFS"
+          test "$(jq -r '.["guard-trial-public"]' <<<"$REFS")" = "ghcr.io/example/guard-trial-public@sha-a"
+          test "$(jq -r '.["guard-trial-public-two"]' <<<"$REFS")" = "ghcr.io/example/guard-trial-public-two@sha-b"
+          test "$(jq -r '.["guard-trial-public-three"]' <<<"$REFS")" = "ghcr.io/example/guard-trial-public-three@sha-c"
+          echo all three outputs kept
