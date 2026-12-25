@@ -1,0 +1,47 @@
+# Trial: the guard's analysis and the judge's identity token on ubuntu-slim, against ubuntu-26.04 (timings only).
+name: essai-slim
+on:
+  pull_request:
+permissions: {}
+jobs:
+  analyse:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-slim, ubuntu-26.04]
+        target: [awesome-lego, runner-ci]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowler-hats/.github
+          ref: 63f53e0862eda9a7983904d3bcc6145a03e39ff0
+          path: .garde
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: bowler-hats/${{ matrix.target }}
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Pinned tools
+        run: time bash .garde/garde/install-tools.sh "$RUNNER_TEMP/garde-tools"
+      - name: Analysis of the last commit, whole history
+        run: |
+          nproc
+          base=$(git -C target rev-parse HEAD^1)
+          time "$RUNNER_TEMP/garde-tools/venv/bin/python" .garde/garde/garde.py analyse --target target --garde .garde --base "$base" --tools "$RUNNER_TEMP/garde-tools" || true
+  jeton:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Identity token available (not printed, not exchanged)
+        run: |
+          test -n "$ACTIONS_ID_TOKEN_REQUEST_URL"
+          n=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=trial" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["value"]))')
+          echo "token length $n"
