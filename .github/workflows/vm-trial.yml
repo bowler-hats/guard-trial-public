@@ -77,8 +77,7 @@ jobs:
                 echo "RESULT home address through the redirection: \$(curl -sk -m 6 -o /dev/null -w '%{http_code}' https://192.168.1.1/ || true)"
                 echo "RESULT memory used at the end: \$(free -m | awk '/Mem/{print \$3}') MB, disk \$(df -m / | awk 'END{print \$3}') MB"
           runcmd:
-            - [sh, -c, "bash /root/check.sh > /dev/ttyS0 2>&1"]
-          power_state: {mode: poweroff}
+            - [systemd-run, --no-block, sh, -c, "bash /root/check.sh > /dev/ttyS0 2>&1; systemctl poweroff"]
           Y
           } | sed 's/^          //' > j1/user-data
           chmod -R a+rX j1; docker volume create disk >/dev/null
@@ -88,5 +87,5 @@ jobs:
             --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true --pids-limit 512 --memory 9g --memory-swap 9g \
             --network inner -v disk:/vm -v "$PWD/base:/base:ro" -v "$PWD/j1:/job:ro" vmbox 2>&1 | tr -d '\r' | tee vm.log | grep -a --line-buffered -E '^container:|RESULT|FAILED|rror' || true
           echo "whole life of the VM: $(( $(date +%s) - s )) s"
-          tail -60 vm.log
+          grep -av '  OK  ' vm.log | tail -60
           docker ps -a --format '{{.Names}} {{.Status}}'; docker logs egress 2>&1 | grep -c DENIED || true
