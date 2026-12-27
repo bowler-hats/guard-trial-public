@@ -18,7 +18,7 @@ jobs:
       - name: Host
         run: uname -r; nproc; free -g | head -2; docker version --format '{{.Server.Version}}'; ls -ln /dev/kvm; cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
       - name: Same work directly on this runner (reference)
-        run: sudo -E bash vm/work.sh; docker image rm -f img >/dev/null; docker builder prune -af >/dev/null
+        run: sudo bash vm/work.sh; sudo docker image rm -f img >/dev/null; sudo docker builder prune -af >/dev/null
       - name: Base disk (once per image release)
         run: |
           docker build -q -t vmbox vm
@@ -98,10 +98,35 @@ jobs:
             sleep 5; docker exec bk mkdir -p /tmp/c; docker cp -q Dockerfile bk:/tmp/c/Dockerfile
             docker exec bk buildctl build --frontend dockerfile.v0 --local context=/tmp/c --local dockerfile=/tmp/c >/tmp/o 2>&1 && echo "RESULT buildkit [$p]: BUILD OK" || echo "RESULT buildkit [$p]: FAILED $(docker logs bk 2>&1 | tail -1 | cut -c1-200)"
           done
-          for p in rootlesskit podman; do
-            docker rm -f dr >/dev/null 2>&1
-            docker run -d --name dr --security-opt seccomp=unconfined --security-opt "apparmor=$p" --security-opt systempaths=unconfined --device /dev/net/tun -e DOCKER_TLS_CERTDIR= docker:dind-rootless >/dev/null || continue
-            sleep 15
-            docker exec dr docker -H unix:///run/user/1000/docker.sock run --rm --read-only --cap-drop ALL mirror.gcr.io/library/busybox:1.37 echo ok >/tmp/o 2>&1 && echo "RESULT rootless docker [$p]: RUN OK" || echo "RESULT rootless docker [$p]: FAILED $(tail -1 /tmp/o | cut -c1-200) / $(docker logs dr 2>&1 | tail -1 | cut -c1-200)"
-          done
+          dpkg -S /etc/apparmor.d/rootlesskit /etc/apparmor.d/podman | sed 's/^/RESULT shipped by: /'
+          # smallest set of relaxations BuildKit accepts under the shipped profile
+          t() { n=$1; shift; docker rm -f bk >/dev/null 2>&1; docker run -d --name bk "$@" >/dev/null 2>/tmp/e; sleep 5
+            docker exec bk mkdir -p /tmp/c; docker cp -q Dockerfile bk:/tmp/c/Dockerfile
+            docker exec bk buildctl build --frontend dockerfile.v0 --local context=/tmp/c --local dockerfile=/tmp/c >/tmp/o 2>&1 && echo "RESULT buildkit, $n: BUILD OK" || echo "RESULT buildkit, $n: FAILED $(docker logs bk 2>&1 | tail -1 | cut -c1-200)"; }
+          t "default seccomp" --security-opt apparmor=rootlesskit --security-opt systempaths=unconfined "$img"
+          t "masked /proc, no process sandbox" --security-opt apparmor=rootlesskit --security-opt seccomp=unconfined "$img" --oci-worker-no-process-sandbox
+          t "no capability but setuid setgid" --security-opt apparmor=rootlesskit --security-opt seccomp=unconfined --security-opt systempaths=unconfined --cap-drop ALL --cap-add SETUID --cap-add SETGID "$img"
+          t "no-new-privileges" --security-opt apparmor=rootlesskit --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt no-new-privileges:true "$img"
+          exit 0
+  rootless-docker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: A whole Docker, rootless, under a shipped profile
+        run: |
+          set +e
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          mkdir run; chmod 777 run
+          docker run -d --name dr --security-opt seccomp=unconfined --security-opt apparmor=rootlesskit --security-opt systempaths=unconfined --device /dev/net/tun --device /dev/fuse \
+            -v "$PWD/run:/sock" docker:dind-rootless dockerd --host=unix:///sock/docker.sock
+          for i in $(seq 40); do sudo test -S run/docker.sock && break; sleep 1; done; sleep 2
+          docker logs dr 2>&1 | tail -15 | cut -c1-240
+          export DOCKER_HOST=unix://$PWD/run/docker.sock
+          echo "RESULT rootless docker: $(sudo -E docker info --format '{{.ServerVersion}} {{.Driver}} {{.SecurityOptions}}' 2>&1 | tail -1)"
+          sudo -E env HOME=/root bash vm/work.sh | sed 's/^RESULT/RESULT rootless,/'
           exit 0
