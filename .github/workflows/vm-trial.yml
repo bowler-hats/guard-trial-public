@@ -60,7 +60,6 @@ jobs:
                 r "guest, proxy to cloud metadata (403)" http://169.254.169.254/ "-x \$P"
                 echo "RESULT docker in guest: \$(docker info --format '{{.ServerVersion}} {{.Driver}}'); ready at \$(cut -d' ' -f1 /proc/uptime) s"
                 systemctl daemon-reload; systemctl restart docker
-                P=\$P timeout 150 bash /root/work.sh
                 echo "RESULT now without any proxy setting: transparent redirection of 443 and 80, names over HTTPS"
                 docker pull -q adguard/dnsproxy:latest
                 printf 'base { log_debug=off; daemon=on; redirector=iptables; }\nredsocks { local_ip=0.0.0.0; local_port=12345; ip=$EIP; port=3128; type=http-connect; }\nredsocks { local_ip=0.0.0.0; local_port=12346; ip=$EIP; port=3128; type=http-relay; }\n' > /etc/r.conf
@@ -70,12 +69,17 @@ jobs:
                 G=\$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
                 docker run -d --name dns --network host adguard/dnsproxy:latest -l \$G -p 53 -u https://1.1.1.1/dns-query
                 rm -f /etc/resolv.conf; echo "nameserver \$G" > /etc/resolv.conf; sleep 2
-                docker builder prune -af >/dev/null; docker image rm -f img >/dev/null
-                env -u P timeout 150 bash /root/work.sh | sed 's/^RESULT/RESULT transparent,/'
-                docker network create --internal in1 >/dev/null; docker network create out1 >/dev/null
-                t() { echo "RESULT container on a \$1 network, by name: \$(docker run --rm --network \$2 --entrypoint python img -c 'import urllib.request as u; print(u.urlopen("https://github.com/", timeout=9).status)' 2>&1 | tail -1 | cut -c1-120)"; }
-                t normal out1; t internal in1
-                echo "RESULT home address through the redirection: \$(curl -sk -m 6 -o /dev/null -w '%{http_code}' https://192.168.1.1/ || true)"
+                I=mirror.gcr.io/library/busybox:1.37; docker pull -q \$I >/dev/null; docker network create --internal in1 >/dev/null; docker network create out1 >/dev/null
+                n() { echo "RESULT names, \$1, \$2 network: \$(docker run --rm --network \$2 \$I nslookup -type=a github.com 2>&1 | tail -4 | tr '\n' ' ')"; }
+                w() { echo "RESULT https, \$1, \$2 network: \$(docker run --rm --network \$2 \$I timeout 12 wget -q -O /dev/null https://github.com/ 2>&1 | tail -1; echo done)"; }
+                echo "RESULT guest names: \$(getent hosts github.com)"; echo "RESULT resolv in container: \$(docker run --rm --network out1 \$I cat /etc/resolv.conf | tr '\n' ' ')"
+                n first bridge; n first out1; n first in1
+                echo "RESULT straight: \$(docker run --rm --network out1 \$I nslookup -type=a github.com \$G 2>&1 | tail -3 | tr '\n' ' ')"
+                docker rm -f dns >/dev/null; docker run -d --name dns --network host adguard/dnsproxy:latest -l 0.0.0.0 -p 5300 -u https://1.1.1.1/dns-query >/dev/null
+                iptables -t nat -I PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5300; iptables -t nat -I OUTPUT -p udp --dport 53 ! -o lo -j REDIRECT --to-ports 5300
+                echo 'nameserver 9.9.9.9' > /etc/resolv.conf; sleep 1
+                echo "RESULT guest names, redirected: \$(getent hosts github.com)"
+                n redirected bridge; n redirected out1; n redirected in1; w redirected out1; w redirected in1
                 echo "RESULT memory used at the end: \$(free -m | awk '/Mem/{print \$3}') MB, disk \$(df -m / | awk 'END{print \$3}') MB"
           runcmd:
             - [systemd-run, --no-block, sh, -c, "bash /root/check.sh > /root/out 2>&1; cat /root/out > /dev/ttyS0; sleep 1; systemctl poweroff"]
