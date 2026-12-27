@@ -60,11 +60,23 @@ jobs:
                 r "guest, proxy to the host (403)" http://$HOST/ "-x \$P"
                 r "guest, proxy to cloud metadata (403)" http://169.254.169.254/ "-x \$P"
                 echo "RESULT docker in guest: \$(docker info --format '{{.ServerVersion}} {{.Driver}}'); ready at \$(cut -d' ' -f1 /proc/uptime) s"
+                systemctl daemon-reload; systemctl restart docker
                 P=\$P bash /root/work.sh
-                # tests that ignore the proxy variables: transparent redirection of TCP in the guest
-                printf 'base { log_debug=off; daemon=on; redirector=iptables; }\nredsocks { local_ip=0.0.0.0; local_port=12345; ip=$EIP; port=3128; type=http-connect; }\n' > /etc/r.conf
-                redsocks -c /etc/r.conf; for c in PREROUTING OUTPUT; do iptables -t nat -I \$c -p tcp --dport 443 ! -d $EIP -j REDIRECT --to-ports 12345; done
-                echo "RESULT container without proxy settings, https: \$(docker run --rm --entrypoint python img -c 'import urllib.request as u; print(u.urlopen("https://1.1.1.1/", timeout=9).status)' 2>&1 | tail -1)"
+                echo "RESULT now without any proxy setting: transparent redirection of 443 and 80, names over HTTPS"
+                docker pull -q adguard/dnsproxy:latest
+                printf 'base { log_debug=off; daemon=on; redirector=iptables; }\nredsocks { local_ip=0.0.0.0; local_port=12345; ip=$EIP; port=3128; type=http-connect; }\nredsocks { local_ip=0.0.0.0; local_port=12346; ip=$EIP; port=3128; type=http-relay; }\n' > /etc/r.conf
+                redsocks -c /etc/r.conf
+                rm /etc/systemd/system/docker.service.d/p.conf; systemctl daemon-reload; systemctl restart docker
+                for c in PREROUTING OUTPUT; do for m in 443:12345 80:12346; do iptables -t nat -I \$c -p tcp --dport \${m%:*} ! -d 172.16.0.0/12 -j REDIRECT --to-ports \${m#*:}; done; done
+                G=\$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+                docker run -d --name dns --network host adguard/dnsproxy:latest -l \$G -p 53 -u https://1.1.1.1/dns-query
+                rm -f /etc/resolv.conf; echo "nameserver \$G" > /etc/resolv.conf; sleep 2
+                docker builder prune -af >/dev/null; docker image rm -f img >/dev/null
+                env -u P bash /root/work.sh | sed 's/^RESULT/RESULT transparent,/'
+                docker network create --internal in1 >/dev/null; docker network create out1 >/dev/null
+                t() { echo "RESULT container on a \$1 network, by name: \$(docker run --rm --network \$2 --entrypoint python img -c 'import urllib.request as u; print(u.urlopen("https://github.com/", timeout=9).status)' 2>&1 | tail -1 | cut -c1-120)"; }
+                t normal out1; t internal in1
+                echo "RESULT home address through the redirection: \$(curl -sk -m 6 -o /dev/null -w '%{http_code}' https://192.168.1.1/ || true)"
                 echo "RESULT memory used at the end: \$(free -m | awk '/Mem/{print \$3}') MB, disk \$(df -m / | awk 'END{print \$3}') MB"
           runcmd:
             - [sh, -c, "bash /root/check.sh > /dev/ttyS0 2>&1"]
@@ -79,54 +91,5 @@ jobs:
             --network inner -v disk:/vm -v "$PWD/base:/base:ro" -v "$PWD/j1:/job:ro" vmbox > vm.log 2>&1 || echo "exit $?"
           echo "whole life of the VM: $(( $(date +%s) - s )) s"
           grep -aE '^container:|RESULT|FAILED' vm.log | tr -d '\r' || true
-          grep -aq 'memory used' vm.log || tail -80 vm.log
+          grep -aq 'memory used' vm.log || tail -80 vm.log; ! grep -aq FAILED vm.log || tail -150 vm.log
           docker ps -a --format '{{.Names}} {{.Status}}'; docker logs egress 2>&1 | grep -c DENIED || true
-  shipped-profiles:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Rootless builders under the profiles Ubuntu already loads
-        run: |
-          set +e
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
-          sudo aa-status --json | jq -r '.profiles | to_entries[] | select(.value=="unconfined") | .key' | tr '\n' ' '; echo
-          img=moby/buildkit:v0.26.3-rootless; docker pull -q "$img"; docker pull -q docker:dind-rootless
-          printf 'FROM mirror.gcr.io/library/busybox:1.37\nRUN echo ok > /x && cat /x\n' > Dockerfile
-          for p in rootlesskit podman buildah runc crun ch-run; do
-            docker rm -f bk >/dev/null 2>&1
-            docker run -d --name bk --security-opt seccomp=unconfined --security-opt "apparmor=$p" --security-opt systempaths=unconfined "$img" >/dev/null 2>/tmp/e || { echo "RESULT buildkit [$p]: refused $(tail -1 /tmp/e | cut -c1-200)"; continue; }
-            sleep 5; docker exec bk mkdir -p /tmp/c; docker cp -q Dockerfile bk:/tmp/c/Dockerfile
-            docker exec bk buildctl build --frontend dockerfile.v0 --local context=/tmp/c --local dockerfile=/tmp/c >/tmp/o 2>&1 && echo "RESULT buildkit [$p]: BUILD OK" || echo "RESULT buildkit [$p]: FAILED $(docker logs bk 2>&1 | tail -1 | cut -c1-200)"
-          done
-          dpkg -S /etc/apparmor.d/rootlesskit /etc/apparmor.d/podman | sed 's/^/RESULT shipped by: /'
-          # smallest set of relaxations BuildKit accepts under the shipped profile
-          t() { n=$1; shift; docker rm -f bk >/dev/null 2>&1; docker run -d --name bk "$@" >/dev/null 2>/tmp/e; sleep 5
-            docker exec bk mkdir -p /tmp/c; docker cp -q Dockerfile bk:/tmp/c/Dockerfile
-            docker exec bk buildctl build --frontend dockerfile.v0 --local context=/tmp/c --local dockerfile=/tmp/c >/tmp/o 2>&1 && echo "RESULT buildkit, $n: BUILD OK" || echo "RESULT buildkit, $n: FAILED $(docker logs bk 2>&1 | tail -1 | cut -c1-200)"; }
-          t "default seccomp" --security-opt apparmor=rootlesskit --security-opt systempaths=unconfined "$img"
-          t "masked /proc, no process sandbox" --security-opt apparmor=rootlesskit --security-opt seccomp=unconfined "$img" --oci-worker-no-process-sandbox
-          t "no capability but setuid setgid" --security-opt apparmor=rootlesskit --security-opt seccomp=unconfined --security-opt systempaths=unconfined --cap-drop ALL --cap-add SETUID --cap-add SETGID "$img"
-          t "no-new-privileges" --security-opt apparmor=rootlesskit --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt no-new-privileges:true "$img"
-          exit 0
-  rootless-docker:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: A whole Docker, rootless, under a shipped profile
-        run: |
-          set +e
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
-          mkdir run; chmod 777 run
-          docker run -d --name dr --security-opt seccomp=unconfined --security-opt apparmor=rootlesskit --security-opt systempaths=unconfined --device /dev/net/tun --device /dev/fuse \
-            -v "$PWD/run:/sock" docker:dind-rootless dockerd --host=unix:///sock/docker.sock
-          for i in $(seq 40); do sudo test -S run/docker.sock && break; sleep 1; done; sleep 2
-          docker logs dr 2>&1 | tail -15 | cut -c1-240
-          export DOCKER_HOST=unix://$PWD/run/docker.sock
-          echo "RESULT rootless docker: $(sudo -E docker info --format '{{.ServerVersion}} {{.Driver}} {{.SecurityOptions}}' 2>&1 | tail -1)"
-          sudo -E env HOME=/root bash vm/work.sh | sed 's/^RESULT/RESULT rootless,/'
-          exit 0
