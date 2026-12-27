@@ -29,7 +29,7 @@ jobs:
           sudo chown "$USER" base/*; mv base/baked.img base/base.img; chmod a+r base/base.img; sudo rm -rf v0; ls -lh base
       - name: One job in the VM, container without any privilege, behind the proxy
         run: |
-          docker network create --internal --driver bridge -o com.docker.network.bridge.gateway_mode_ipv4=isolated inner
+          docker network create --internal --subnet 100.100.0.0/24 --driver bridge -o com.docker.network.bridge.gateway_mode_ipv4=isolated inner
           docker run -d --name egress --read-only --tmpfs /tmp --tmpfs /run --tmpfs /var/spool/squid --tmpfs /var/log/squid --cap-drop ALL --security-opt no-new-privileges:true \
             ghcr.io/bowler-hats/runner-ci-egress:1.10.1@sha256:604e81c909094b6ecd5b76ba824d32a327f495a99c1b67b45517d7227f8b6db5
           docker network connect inner egress; sleep 3
