@@ -1,0 +1,29 @@
+# Trial: can a job post a check on a commit that no branch holds yet, then advance a branch to it?
+# Runs only on this trial branch and moves only this trial branch.
+name: delivery-check-trial
+on:
+  push:
+    branches: [claude/project-thread-bbgpsz]
+permissions: {}
+jobs:
+  trial:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 3
+    permissions:
+      contents: write # one commit on this trial branch, through the Git data API
+      checks: write # the check posted on that commit
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: claude/project-thread-bbgpsz
+        run: |
+          set -euo pipefail
+          r="repos/$GITHUB_REPOSITORY"
+          tree=$(gh api "$r/git/commits/$GITHUB_SHA" --jq .tree.sha)
+          commit=$(jq -n --arg t "$tree" --arg p "$GITHUB_SHA" '{message: "Trial delivery commit", tree: $t, parents: [$p]}' |
+            gh api "$r/git/commits" --input - --jq .sha)
+          echo "commit $commit (on no branch)"
+          gh api "$r/check-runs" -f name=delivered -f head_sha="$commit" -f status=completed -f conclusion=success \
+            --jq '"check \(.name) app=\(.app.id) \(.app.slug) conclusion=\(.conclusion) sha=\(.head_sha)"'
+          gh api "$r/commits/$commit/check-runs" --jq '.check_runs[] | "read back: \(.name) app=\(.app.id) \(.conclusion)"'
+          gh api -X PATCH "$r/git/refs/heads/$BRANCH" -f sha="$commit" -F force=false --jq '"ref -> \(.object.sha)"'
