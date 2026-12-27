@@ -8,7 +8,7 @@ permissions: {}
 jobs:
   vm:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 14
     permissions:
       contents: read
     steps:
@@ -17,8 +17,6 @@ jobs:
           persist-credentials: false
       - name: Host
         run: uname -r; nproc; free -g | head -2; docker version --format '{{.Server.Version}}'; ls -ln /dev/kvm; cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
-      - name: Same work directly on this runner (reference)
-        run: sudo bash vm/work.sh; sudo docker image rm -f img >/dev/null; sudo docker builder prune -af >/dev/null
       - name: Base disk (once per image release)
         run: |
           docker build -q -t vmbox vm
@@ -61,7 +59,7 @@ jobs:
                 r "guest, proxy to cloud metadata (403)" http://169.254.169.254/ "-x \$P"
                 echo "RESULT docker in guest: \$(docker info --format '{{.ServerVersion}} {{.Driver}}'); ready at \$(cut -d' ' -f1 /proc/uptime) s"
                 systemctl daemon-reload; systemctl restart docker
-                P=\$P bash /root/work.sh
+                P=\$P timeout 150 bash /root/work.sh
                 echo "RESULT now without any proxy setting: transparent redirection of 443 and 80, names over HTTPS"
                 docker pull -q adguard/dnsproxy:latest
                 printf 'base { log_debug=off; daemon=on; redirector=iptables; }\nredsocks { local_ip=0.0.0.0; local_port=12345; ip=$EIP; port=3128; type=http-connect; }\nredsocks { local_ip=0.0.0.0; local_port=12346; ip=$EIP; port=3128; type=http-relay; }\n' > /etc/r.conf
@@ -72,7 +70,7 @@ jobs:
                 docker run -d --name dns --network host adguard/dnsproxy:latest -l \$G -p 53 -u https://1.1.1.1/dns-query
                 rm -f /etc/resolv.conf; echo "nameserver \$G" > /etc/resolv.conf; sleep 2
                 docker builder prune -af >/dev/null; docker image rm -f img >/dev/null
-                env -u P bash /root/work.sh | sed 's/^RESULT/RESULT transparent,/'
+                env -u P timeout 150 bash /root/work.sh | sed 's/^RESULT/RESULT transparent,/'
                 docker network create --internal in1 >/dev/null; docker network create out1 >/dev/null
                 t() { echo "RESULT container on a \$1 network, by name: \$(docker run --rm --network \$2 --entrypoint python img -c 'import urllib.request as u; print(u.urlopen("https://github.com/", timeout=9).status)' 2>&1 | tail -1 | cut -c1-120)"; }
                 t normal out1; t internal in1
@@ -86,10 +84,9 @@ jobs:
           chmod -R a+rX j1; docker volume create disk >/dev/null
           docker run --rm -v disk:/vm --entrypoint chown vmbox 1001:1001 /vm
           s=$(date +%s)
-          timeout 1500 docker run --rm --name vm --user 1001:1001 --group-add "$(stat -c %g /dev/kvm)" --device /dev/kvm \
+          timeout 480 docker run --rm --name vm --user 1001:1001 --group-add "$(stat -c %g /dev/kvm)" --device /dev/kvm \
             --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true --pids-limit 512 --memory 9g --memory-swap 9g \
-            --network inner -v disk:/vm -v "$PWD/base:/base:ro" -v "$PWD/j1:/job:ro" vmbox > vm.log 2>&1 || echo "exit $?"
+            --network inner -v disk:/vm -v "$PWD/base:/base:ro" -v "$PWD/j1:/job:ro" vmbox 2>&1 | tr -d '\r' | tee vm.log | grep -a --line-buffered -E '^container:|RESULT|FAILED|rror' || true
           echo "whole life of the VM: $(( $(date +%s) - s )) s"
-          grep -aE '^container:|RESULT|FAILED' vm.log | tr -d '\r' || true
-          grep -aq 'memory used' vm.log || tail -80 vm.log; ! grep -aq FAILED vm.log || tail -150 vm.log
+          tail -60 vm.log
           docker ps -a --format '{{.Names}} {{.Status}}'; docker logs egress 2>&1 | grep -c DENIED || true
