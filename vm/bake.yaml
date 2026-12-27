@@ -1,0 +1,6 @@
+#cloud-config
+package_update: true
+packages: [docker.io, docker-buildx, docker-compose-v2, redsocks]
+runcmd:
+  - [sh, -c, "systemctl disable redsocks; docker version --format 'BAKED docker {{.Server.Version}}' > /dev/ttyS0; cloud-init clean --logs; sync"]
+power_state: {mode: poweroff}

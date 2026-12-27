@@ -1,0 +1,107 @@
+# Trial, never merged: (1) a disposable VM inside an unprivileged container that only receives /dev/kvm, behind the
+# egress proxy already published for our runners; (2) rootless builders under the AppArmor profiles Ubuntu ships.
+# Read-only, no secret, GitHub-hosted runner only.
+name: vm-trial
+on:
+  pull_request:
+permissions: {}
+jobs:
+  vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Host
+        run: uname -r; nproc; free -g | head -2; docker version --format '{{.Server.Version}}'; ls -ln /dev/kvm; cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      - name: Same work directly on this runner (reference)
+        run: sudo -E bash vm/work.sh; docker image rm -f img >/dev/null; docker builder prune -af >/dev/null
+      - name: Base disk (once per image release)
+        run: |
+          docker build -q -t vmbox vm
+          mkdir -p base v0 && curl -fsSLo base/base.img https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+          qemu=$(stat -c %g /dev/kvm)
+          cp vm/bake.yaml v0/job.yaml; mkdir -p j0; cp vm/bake.yaml j0/user-data; chmod -R a+rwX v0 j0 base
+          time timeout 900 docker run --rm --device /dev/kvm -v "$PWD/base:/base:ro" -v "$PWD/j0:/job:ro" -v "$PWD/v0:/vm" vmbox > bake.log 2>&1 || true
+          grep -a BAKED bake.log || { tail -60 bake.log; exit 1; }
+          docker run --rm --entrypoint qemu-img -v "$PWD/base:/base" -v "$PWD/v0:/vm" vmbox convert -O qcow2 /vm/disk.img /base/baked.img
+          sudo chown "$USER" base/*; mv base/baked.img base/base.img; chmod a+r base/base.img; sudo rm -rf v0; ls -lh base
+      - name: One job in the VM, container without any privilege, behind the proxy
+        run: |
+          docker network create --internal --driver bridge -o com.docker.network.bridge.gateway_mode_ipv4=isolated inner
+          docker run -d --name egress --read-only --tmpfs /tmp --tmpfs /run --tmpfs /var/spool/squid --tmpfs /var/log/squid --cap-drop ALL --security-opt no-new-privileges:true \
+            ghcr.io/bowler-hats/runner-ci-egress:1.10.1@sha256:604e81c909094b6ecd5b76ba824d32a327f495a99c1b67b45517d7227f8b6db5
+          docker network connect inner egress; sleep 3
+          EIP=$(docker inspect -f '{{(index .NetworkSettings.Networks "inner").IPAddress}}' egress)
+          HOST=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+          mkdir j1; { cat <<Y
+          #cloud-config
+          bootcmd:
+            - [sh, -c, "echo RESULT guest boot to user space: \$(cut -d' ' -f1 /proc/uptime) s > /dev/ttyS0"]
+          write_files:
+            - path: /etc/systemd/system/docker.service.d/p.conf
+              content: |
+                [Service]
+                Environment=HTTP_PROXY=http://$EIP:3128 HTTPS_PROXY=http://$EIP:3128
+            - path: /root/work.sh
+              encoding: b64
+              content: $(base64 -w0 vm/work.sh)
+            - path: /root/check.sh
+              content: |
+                export P=http://$EIP:3128
+                r() { echo "RESULT \$1: \$(curl -s -m 6 -o /dev/null -w '%{http_code}' \$3 \$2 || true)"; }
+                r "guest, direct to the Internet (000 = blocked)" https://1.1.1.1/
+                r "guest, direct to the host" http://$HOST:22/
+                r "guest, proxy to the Internet" https://github.com/ "-x \$P"
+                r "guest, proxy to a home address (403)" http://192.168.1.1/ "-x \$P"
+                r "guest, proxy to the host (403)" http://$HOST/ "-x \$P"
+                r "guest, proxy to cloud metadata (403)" http://169.254.169.254/ "-x \$P"
+                echo "RESULT docker in guest: \$(docker info --format '{{.ServerVersion}} {{.Driver}}'); ready at \$(cut -d' ' -f1 /proc/uptime) s"
+                P=\$P bash /root/work.sh
+                # tests that ignore the proxy variables: transparent redirection of TCP in the guest
+                printf 'base { log_debug=off; daemon=on; redirector=iptables; }\nredsocks { local_ip=0.0.0.0; local_port=12345; ip=$EIP; port=3128; type=http-connect; }\n' > /etc/r.conf
+                redsocks -c /etc/r.conf; for c in PREROUTING OUTPUT; do iptables -t nat -I \$c -p tcp --dport 443 ! -d $EIP -j REDIRECT --to-ports 12345; done
+                echo "RESULT container without proxy settings, https: \$(docker run --rm --entrypoint python img -c 'import urllib.request as u; print(u.urlopen("https://1.1.1.1/", timeout=9).status)' 2>&1 | tail -1)"
+                echo "RESULT memory used at the end: \$(free -m | awk '/Mem/{print \$3}') MB, disk \$(df -m / | awk 'END{print \$3}') MB"
+          runcmd:
+            - [sh, -c, "bash /root/check.sh > /dev/ttyS0 2>&1"]
+          power_state: {mode: poweroff}
+          Y
+          } | sed 's/^          //' > j1/user-data
+          chmod -R a+rX j1; docker volume create disk >/dev/null
+          docker run --rm -v disk:/vm --entrypoint chown vmbox 1001:1001 /vm
+          s=$(date +%s)
+          timeout 1500 docker run --rm --name vm --user 1001:1001 --group-add "$(stat -c %g /dev/kvm)" --device /dev/kvm \
+            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true --pids-limit 512 --memory 9g --memory-swap 9g \
+            --network inner -v disk:/vm -v "$PWD/base:/base:ro" -v "$PWD/j1:/job:ro" vmbox > vm.log 2>&1 || echo "exit $?"
+          echo "whole life of the VM: $(( $(date +%s) - s )) s"
+          grep -aE '^container:|RESULT|FAILED' vm.log | tr -d '\r' || true
+          grep -aq 'memory used' vm.log || tail -80 vm.log
+          docker ps -a --format '{{.Names}} {{.Status}}'; docker logs egress 2>&1 | grep -c DENIED || true
+  shipped-profiles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Rootless builders under the profiles Ubuntu already loads
+        run: |
+          set +e
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          sudo aa-status --json | jq -r '.profiles | to_entries[] | select(.value=="unconfined") | .key' | tr '\n' ' '; echo
+          img=moby/buildkit:v0.26.3-rootless; docker pull -q "$img"; docker pull -q docker:dind-rootless
+          printf 'FROM mirror.gcr.io/library/busybox:1.37\nRUN echo ok > /x && cat /x\n' > Dockerfile
+          for p in rootlesskit podman buildah runc crun ch-run; do
+            docker rm -f bk >/dev/null 2>&1
+            docker run -d --name bk --security-opt seccomp=unconfined --security-opt "apparmor=$p" --security-opt systempaths=unconfined "$img" >/dev/null 2>/tmp/e || { echo "RESULT buildkit [$p]: refused $(tail -1 /tmp/e | cut -c1-200)"; continue; }
+            sleep 5; docker exec bk mkdir -p /tmp/c; docker cp -q Dockerfile bk:/tmp/c/Dockerfile
+            docker exec bk buildctl build --frontend dockerfile.v0 --local context=/tmp/c --local dockerfile=/tmp/c >/tmp/o 2>&1 && echo "RESULT buildkit [$p]: BUILD OK" || echo "RESULT buildkit [$p]: FAILED $(docker logs bk 2>&1 | tail -1 | cut -c1-200)"
+          done
+          for p in rootlesskit podman; do
+            docker rm -f dr >/dev/null 2>&1
+            docker run -d --name dr --security-opt seccomp=unconfined --security-opt "apparmor=$p" --security-opt systempaths=unconfined --device /dev/net/tun -e DOCKER_TLS_CERTDIR= docker:dind-rootless >/dev/null || continue
+            sleep 15
+            docker exec dr docker -H unix:///run/user/1000/docker.sock run --rm --read-only --cap-drop ALL mirror.gcr.io/library/busybox:1.37 echo ok >/tmp/o 2>&1 && echo "RESULT rootless docker [$p]: RUN OK" || echo "RESULT rootless docker [$p]: FAILED $(tail -1 /tmp/o | cut -c1-200) / $(docker logs dr 2>&1 | tail -1 | cut -c1-200)"
+          done
+          exit 0
