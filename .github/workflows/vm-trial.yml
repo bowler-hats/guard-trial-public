@@ -62,8 +62,8 @@ jobs:
                 systemctl daemon-reload; systemctl restart docker
                 echo "RESULT now without any proxy setting: transparent redirection of 443 and 80, names over HTTPS"
                 docker pull -q adguard/dnsproxy:latest
-                printf 'base { log_debug=off; daemon=on; redirector=iptables; }\nredsocks { local_ip=0.0.0.0; local_port=12345; ip=$EIP; port=3128; type=http-connect; }\nredsocks { local_ip=0.0.0.0; local_port=12346; ip=$EIP; port=3128; type=http-relay; }\n' > /etc/r.conf
-                redsocks -c /etc/r.conf
+                printf 'base { log_debug=off; log_info=on; log=stderr; daemon=off; redirector=iptables; }\nredsocks { local_ip=0.0.0.0; local_port=12345; ip=$EIP; port=3128; type=http-connect; }\nredsocks { local_ip=0.0.0.0; local_port=12346; ip=$EIP; port=3128; type=http-relay; }\n' > /etc/r.conf
+                systemd-run --unit rs -p LimitNOFILE=65536 redsocks -c /etc/r.conf; sleep 1; echo "RESULT listening: \$(ss -ltnH | grep -c ':1234[56] ')"
                 rm /etc/systemd/system/docker.service.d/p.conf; systemctl daemon-reload; systemctl restart docker
                 for c in PREROUTING OUTPUT; do for m in 443:12345 80:12346; do iptables -t nat -I \$c -p tcp --dport \${m%:*} ! -d 172.16.0.0/12 -j REDIRECT --to-ports \${m#*:}; done; done
                 G=\$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
@@ -72,12 +72,9 @@ jobs:
                 I=mirror.gcr.io/library/busybox:1.37; docker pull -q \$I >/dev/null; docker network create --internal in1 >/dev/null; docker network create out1 >/dev/null
                 n() { echo "RESULT names, \$1, \$2 network: \$(docker run --rm --network \$2 \$I nslookup -type=a github.com 2>&1 | tail -4 | tr '\n' ' ')"; }
                 w() { echo "RESULT https, \$1, \$2 network: \$(docker run --rm --network \$2 \$I timeout 12 wget -q -O /dev/null https://github.com/ 2>&1 | tail -1; echo done)"; }
-                for i in 1 2 3; do echo "RESULT https by address, \$i: \$(curl -s -m 8 -o /dev/null -w '%{http_code} %{time_total}s' https://1.1.1.1/)"; echo "RESULT DoH by curl: \$(curl -s -m 8 -H 'accept: application/dns-json' 'https://1.1.1.1/dns-query?name=github.com&type=A' | cut -c1-160)"; echo "RESULT names \$i: \$(getent hosts github.com)"; done
-                docker logs dns 2>&1 | tail -12 | cut -c1-250 | sed 's/^/RESULT dns log: /'
-                docker rm -f dns >/dev/null
-                for u in tls://1.1.1.1 https://9.9.9.9/dns-query https://dns.google/dns-query; do
-                docker rm -f dns >/dev/null 2>&1; docker run -d --name dns --network host adguard/dnsproxy:latest -l \$G -p 53 -u \$u -b tcp://1.1.1.1:53 --timeout 5s >/dev/null; sleep 2
-                echo "RESULT upstream \$u: \$(getent hosts github.com)"; done
+                echo "RESULT daemon proxy: \$(docker info 2>/dev/null | grep -ci proxy)"
+                for i in 1 2; do echo "RESULT https by address, \$i: \$(curl -sv -m 8 -o /dev/null -w '%{http_code}' https://1.1.1.1/ 2>&1 | tail -3 | tr '\n' ' ')"; echo "RESULT names \$i: \$(getent ahostsv4 github.com | head -1)"; done
+                journalctl -u rs --no-pager | tail -8 | cut -c1-220 | sed 's/^/RESULT redsocks: /'; iptables -t nat -S | grep -E 'REDIRECT' | sed 's/^/RESULT rule: /'
                 n last bridge; n last out1; n last in1; w last out1; w last in1
                 echo "RESULT memory used at the end: \$(free -m | awk '/Mem/{print \$3}') MB, disk \$(df -m / | awk 'END{print \$3}') MB"
           runcmd:
