@@ -10,7 +10,7 @@ jobs:
   # As deliver.sh does: the check written through the API on a commit that no branch holds.
   api-mark:
     runs-on: ubuntu-slim
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       contents: write # deploy-essai, through the Git data API
       checks: write # the mark
@@ -29,11 +29,11 @@ jobs:
           want() { local e=$1 what=$2 said; shift 2
             if said=$("$@" 2>&1); then got=accepted; elif grep -qi "rule" <<<"$said"; then got=refused; else got=failed; fi; echo "$said"
             if [ "$got" = "$e" ]; then echo "OK   $what: $got"; else echo "::error::$what: $got, $e expected"; bad=1; fi; }
+          never=$(commit "never marked")
+          want refused "create a deploy-* branch on a commit without the mark" gh api "$r/git/refs" -f ref="refs/heads/deploy-essai-$GITHUB_RUN_ID" -f sha="$never"
           if parent=$(gh api "$r/git/ref/heads/deploy-essai" --jq .object.sha 2>/dev/null); then
             echo "deploy-essai is already there: creation not tried again"
           else
-            first=$(commit "first, not marked")
-            want refused "create deploy-essai on a commit without the mark" gh api "$r/git/refs" -f ref=refs/heads/deploy-essai -f sha="$first" --silent
             parent=$(commit "first, marked"); mark "$parent"
             want accepted "create deploy-essai on a marked commit" gh api "$r/git/refs" -f ref=refs/heads/deploy-essai -f sha="$parent" --silent
           fi
@@ -44,11 +44,20 @@ jobs:
           # What `prod` meets after a cancelled run: the commit in between carries no mark, the one it moves to does.
           between=$(commit "in between, not marked" "$next"); tip=$(commit "after it, marked" "$between"); mark "$tip"
           want accepted "advance deploy-essai over a commit without the mark" move "$tip"
-          # Is the mark always read at once, as deliver.sh needs?
-          for i in 1 2 3 4 5 6 7 8; do
-            next=$(commit "again $i, marked" "$tip"); mark "$next" >/dev/null
-            want accepted "marked then moved at once, $i" move "$next"; tip=$next
+          # The mark is not always read at once (31/12/2026: refused once in 16): as deliver.sh does, try again, and count.
+          max=0; again=0; n=60
+          for i in $(seq "$n"); do
+            next=$(commit "again $i, marked" "$tip"); mark "$next" >/dev/null; t0=$(date +%s%3N); done=
+            for wait in 0 1 2 4 8 16; do
+              sleep "$wait"
+              if move "$next" >/dev/null 2>&1; then done=1; break; fi
+              echo "$i: refused after $(( $(date +%s%3N) - t0 )) ms"
+            done
+            [ -n "$done" ] || { echo "::error::marked then moved, $i: still refused"; bad=1; break; }
+            t=$(( $(date +%s%3N) - t0 )); [ "$wait" = 0 ] || { again=$((again + 1)); [ "$t" -le "$max" ] || max=$t; }
+            tip=$next
           done
+          echo "OK   marked then moved, $n times: $again needed another try, longest $max ms"
           exit "$bad"
   # As the two `prod` branches do: the mark is the check of a job of that name, whose commit is the one pushed.
   delivered:
