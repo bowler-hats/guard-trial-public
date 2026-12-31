@@ -25,12 +25,15 @@ jobs:
           commit() { jq -n --arg t "$tree" --arg m "$1" --arg p "${2:-}" '{message: $m, tree: $t, parents: (if $p == "" then [] else [$p] end)}' | gh api "$r/git/commits" --input - --jq .sha; }
           mark() { gh api "$r/check-runs" -f name=delivered -f head_sha="$1" -f status=completed -f conclusion=success --jq '"mark by app \(.app.id)"'; }
           move() { gh api -X PATCH "$r/git/refs/heads/deploy-essai" -f sha="$1" -F force=false --jq .object.sha; }
-          # Refused counts only when GitHub names a violated rule: a failure of another kind proves nothing.
+          # Refused counts only when GitHub names a violated rule. A refused creation answers "Reference update failed" and
+          # no more: the same commit, accepted under a name the rule does not cover, tells that the rule is the cause.
           want() { local e=$1 what=$2 said; shift 2
-            if said=$("$@" 2>&1); then got=accepted; elif grep -qi "rule" <<<"$said"; then got=refused; else got=failed; fi; echo "$said"
+            if said=$("$@" 2>&1); then got=accepted; elif grep -qi "rule\|Reference update failed" <<<"$said"; then got=refused; else got=failed; fi; echo "$said"
             if [ "$got" = "$e" ]; then echo "OK   $what: $got"; else echo "::error::$what: $got, $e expected"; bad=1; fi; }
           never=$(commit "never marked")
           want refused "create a deploy-* branch on a commit without the mark" gh api "$r/git/refs" -f ref="refs/heads/deploy-essai-$GITHUB_RUN_ID" -f sha="$never"
+          want accepted "create a branch of another name on the same commit" gh api "$r/git/refs" -f ref="refs/heads/free-$GITHUB_RUN_ID" -f sha="$never" --jq .object.sha
+          gh api -X DELETE "$r/git/refs/heads/free-$GITHUB_RUN_ID"
           if parent=$(gh api "$r/git/ref/heads/deploy-essai" --jq .object.sha 2>/dev/null); then
             echo "deploy-essai is already there: creation not tried again"
           else
@@ -44,8 +47,8 @@ jobs:
           # What `prod` meets after a cancelled run: the commit in between carries no mark, the one it moves to does.
           between=$(commit "in between, not marked" "$next"); tip=$(commit "after it, marked" "$between"); mark "$tip"
           want accepted "advance deploy-essai over a commit without the mark" move "$tip"
-          # The mark is not always read at once (31/12/2026: refused once in 16): as deliver.sh does, try again, and count.
-          max=0; again=0; n=60
+          # The mark is not always read at once (31/12/2026: 3 refusals in 136, all gone within 3 s): as deliver.sh does, try again, and count.
+          max=0; again=0; n=20
           for i in $(seq "$n"); do
             next=$(commit "again $i, marked" "$tip"); mark "$next" >/dev/null; t0=$(date +%s%3N); done=
             for wait in 0 1 2 4 8 16; do
