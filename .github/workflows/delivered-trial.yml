@@ -1,0 +1,90 @@
+# Trial of the ruleset `delivery-branches`: what a workflow may put on a branch `deploy-*` with and without the check
+# `delivered`. To copy as .github/workflows/delivered-trial.yml on the branch claude/project-thread-af3bfu of the two trial
+# repositories only, once the ruleset is there. It writes two branches, deploy-essai and deploy-essai-prod, and nothing else.
+name: delivered-trial
+on:
+  push:
+    branches: [claude/project-thread-af3bfu]
+permissions: {}
+jobs:
+  # As deliver.sh does: the check written through the API on a commit that no branch holds.
+  api-mark:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: write # deploy-essai, through the Git data API
+      checks: write # the mark
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          r="repos/$GITHUB_REPOSITORY"; bad=0
+          blob=$(gh api "$r/git/blobs" -f content="$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" -f encoding=utf-8 --jq .sha)
+          tree=$(jq -n --arg b "$blob" '{tree: [{path: "README.md", mode: "100644", type: "blob", sha: $b}]}' | gh api "$r/git/trees" --input - --jq .sha)
+          commit() { jq -n --arg t "$tree" --arg m "$1" --arg p "${2:-}" '{message: $m, tree: $t, parents: (if $p == "" then [] else [$p] end)}' | gh api "$r/git/commits" --input - --jq .sha; }
+          mark() { gh api "$r/check-runs" -f name=delivered -f head_sha="$1" -f status=completed -f conclusion=success --jq '"mark by app \(.app.id)"'; }
+          move() { gh api -X PATCH "$r/git/refs/heads/deploy-essai" -f sha="$1" -F force=false --jq .object.sha; }
+          # Refused counts only when GitHub names a violated rule: a failure of another kind proves nothing.
+          want() { local e=$1 what=$2 said; shift 2
+            if said=$("$@" 2>&1); then got=accepted; elif grep -qi "rule" <<<"$said"; then got=refused; else got=failed; fi; echo "$said"
+            if [ "$got" = "$e" ]; then echo "OK   $what: $got"; else echo "::error::$what: $got, $e expected"; bad=1; fi; }
+          if parent=$(gh api "$r/git/ref/heads/deploy-essai" --jq .object.sha 2>/dev/null); then
+            echo "deploy-essai is already there: creation not tried again"
+          else
+            first=$(commit "first, not marked")
+            want refused "create deploy-essai on a commit without the mark" gh api "$r/git/refs" -f ref=refs/heads/deploy-essai -f sha="$first" --silent
+            parent=$(commit "first, marked"); mark "$parent"
+            want accepted "create deploy-essai on a marked commit" gh api "$r/git/refs" -f ref=refs/heads/deploy-essai -f sha="$parent" --silent
+          fi
+          next=$(commit "next, not marked" "$parent")
+          want refused "advance deploy-essai to a commit without the mark" move "$next"
+          next=$(commit "next, marked" "$parent"); mark "$next"
+          want accepted "advance deploy-essai to a marked commit" move "$next"
+          # What `prod` meets after a cancelled run: the commit in between carries no mark, the one it moves to does.
+          between=$(commit "in between, not marked" "$next"); tip=$(commit "after it, marked" "$between"); mark "$tip"
+          want accepted "advance deploy-essai over a commit without the mark" move "$tip"
+          # Is the mark always read at once, as deliver.sh needs?
+          for i in 1 2 3 4 5 6 7 8; do
+            next=$(commit "again $i, marked" "$tip"); mark "$next" >/dev/null
+            want accepted "marked then moved at once, $i" move "$next"; tip=$next
+          done
+          exit "$bad"
+  # As the two `prod` branches do: the mark is the check of a job of that name, whose commit is the one pushed.
+  delivered:
+    name: ${{ github.event_name == 'push' && 'delivered' || 'not a delivery' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - run: "true"
+  # Never runs, like the same job on a pull request: under which name does its check appear?
+  skipped:
+    name: ${{ github.event_name == 'pull_request' && 'delivered' || 'not a delivery' }}
+    needs: delivered
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - run: "true"
+  job-mark:
+    needs: [delivered, skipped]
+    if: ${{ !cancelled() && needs.delivered.result == 'success' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 3
+    permissions:
+      contents: write # deploy-essai-prod, through the Git references API
+      checks: read # the names of the checks of this commit
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          r="repos/$GITHUB_REPOSITORY"
+          gh api "$r/commits/$GITHUB_SHA/check-runs" --jq '.check_runs[] | "\(.name) | app \(.app.id) | \(.conclusion)"'
+          if gh api "$r/git/ref/heads/deploy-essai-prod" --silent 2>/dev/null; then
+            gh api -X PATCH "$r/git/refs/heads/deploy-essai-prod" -f sha="$GITHUB_SHA" -F force=false --jq .object.sha
+          else
+            gh api "$r/git/refs" -f ref=refs/heads/deploy-essai-prod -f sha="$GITHUB_SHA" --jq .object.sha
+          fi
